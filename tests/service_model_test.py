@@ -4,9 +4,13 @@ from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from fastapi import HTTPException
 from pydantic import ValidationError
 
-from agentscope.app._service._model import get_model
+from agentscope.app._service._model import (
+    get_model,
+    validate_chat_model_config,
+)
 from agentscope.app.storage import ChatModelConfig
 from agentscope.credential import CredentialFactory, OpenAICredential
 from agentscope.model import (
@@ -493,3 +497,64 @@ class GetModelCardDefaultsTest(IsolatedAsyncioTestCase):
 
         self.assertIsInstance(model, CustomChatModel)
         self.assertEqual(64000, model.context_size)
+
+
+class ValidateChatModelConfigTest(IsolatedAsyncioTestCase):
+    """Check write-time validation of chat model parameters."""
+
+    def setUp(self) -> None:
+        """Prepare an access service exposing a DeepSeek credential."""
+        self.access = SimpleNamespace(
+            resolve_credential=AsyncMock(
+                return_value=SimpleNamespace(data=dict(_CREDENTIAL)),
+            ),
+        )
+
+    def _config(self, parameters: dict) -> ChatModelConfig:
+        return ChatModelConfig(
+            type="deepseek_credential",
+            credential_id="cred-1",
+            model="deepseek-v3",
+            parameters=parameters,
+        )
+
+    async def test_invalid_temperature_is_rejected(self) -> None:
+        """temperature above the provider cap fails at write time."""
+        with self.assertRaises(HTTPException) as ctx:
+            await validate_chat_model_config(
+                "user-1",
+                self._config({"temperature": 99}),
+                self.access,
+            )
+        self.assertEqual(400, ctx.exception.status_code)
+
+    async def test_invalid_top_p_is_rejected(self) -> None:
+        """top_p above the provider cap fails at write time."""
+        with self.assertRaises(HTTPException) as ctx:
+            await validate_chat_model_config(
+                "user-1",
+                self._config({"top_p": 2}),
+                self.access,
+            )
+        self.assertEqual(400, ctx.exception.status_code)
+
+    async def test_valid_parameters_are_accepted(self) -> None:
+        """In-range parameters pass validation."""
+        await validate_chat_model_config(
+            "user-1",
+            self._config({"temperature": 0.7, "top_p": 0.9}),
+            self.access,
+        )
+
+    async def test_none_config_is_skipped(self) -> None:
+        """A missing config is a no-op and never resolves credentials."""
+        await validate_chat_model_config("user-1", None, self.access)
+        self.access.resolve_credential.assert_not_called()
+
+    async def test_empty_parameters_are_accepted(self) -> None:
+        """No parameters means nothing to reject."""
+        await validate_chat_model_config(
+            "user-1",
+            self._config({}),
+            self.access,
+        )
